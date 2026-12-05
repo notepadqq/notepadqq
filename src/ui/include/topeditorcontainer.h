@@ -89,7 +89,9 @@ public:
     int getNumEditors();
 
     /**
-     * @brief Disconnects all the signals emitted by all the tabWidgets owned by this object.
+     * @brief Disconnects the signals that the tabWidgets owned by this object emit to this
+     *        container and to themselves. Observers of other objects, e.g. destroyed()
+     *        listeners, stay connected so they still learn when a tabWidget goes away.
      *        This method must only be called on exit, as the TopEditorContainer will become
      *        unusable.
      */

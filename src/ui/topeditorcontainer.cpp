@@ -170,7 +170,10 @@ int TopEditorContainer::getNumEditors()
 void TopEditorContainer::disconnectAllTabWidgets()
 {
     for (int i = 0; i < count(); ++i) {
-        tabWidget(i)->disconnect();
+        EditorTabWidget* widget = tabWidget(i);
+        // A wildcard disconnect() would also cut Qt's own destroyed() observers (style sheet cache).
+        disconnect(widget, nullptr, this, nullptr);
+        disconnect(widget, nullptr, widget, nullptr);
     }
 }
 
