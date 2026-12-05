@@ -47,69 +47,39 @@ void FileReplacer::replaceAll(const DocResult& doc, QString& content, const QStr
         }
     }
 
-    // Similar to QString::replace(...)
-    // Iterate on the matches. For every match, copy in chunks
-    // - the part before the match
+    // Similar to QString::replace(...): build a new string from
+    // - the part of the content before each match
     // - the replacement string, with the proper replacements for the backreferences
+    // - the part of the content after the last match
+    // The views only point into 'content', 'replacement' and the regex matches, none of which
+    // change before the result is assigned back to 'content'.
+    const QStringView source(content);
+    const QStringView replacementView(replacement);
+    const auto appendSlice = [](QString& target, QStringView text, qsizetype from, qsizetype length) {
+        if (length > 0)
+            target.append(text.mid(from, length));
+    };
 
-    int newLength = 0; // length of the new string, with all the replacements
-    int lastEnd = 0;
-    QVector<QStringView> chunks;
-    const QStringView copy = (content);
+    QString result;
+    result.reserve(content.size());
+    qsizetype lastEnd = 0;
 
-    for (const auto& result : doc.results) {
-        int len = result.positionInFile - lastEnd;
-        if (len > 0) {
-            chunks << copy.mid(lastEnd, len); // PERF: using .sliced() could be faster (see also below)
-            newLength += len;
-        }
+    for (const auto& match : doc.results) {
+        appendSlice(result, source, lastEnd, match.positionInFile - lastEnd);
 
-        lastEnd = 0;
-
-        // add the after string, with replacements for the backreferences
+        qsizetype replacementEnd = 0;
         for (const BackReference& backReference : backReferences) {
-            // part of "after" before the backreference
-            len = backReference.pos - lastEnd;
-            if (len > 0) {
-                chunks << replacement.mid(lastEnd, len);
-                newLength += len;
-            }
-
-            // backreference itself
-            len = result.regexMatch.capturedLength(backReference.num);
-            if (len > 0) {
-                chunks << copy.mid(result.regexMatch.capturedStart(backReference.num), len);
-                newLength += len;
-            }
-
-            lastEnd = backReference.pos + 2; // Back reference is length 2 (e.g. "\\1")
+            appendSlice(result, replacementView, replacementEnd, backReference.pos - replacementEnd);
+            result.append(match.regexMatch.capturedView(backReference.num));
+            replacementEnd = backReference.pos + 2; // Back reference is length 2 (e.g. "\\1")
         }
+        appendSlice(result, replacementView, replacementEnd, replacementView.size() - replacementEnd);
 
-        // add the last part of the after string
-        len = replacement.length() - lastEnd;
-        if (len > 0) {
-            chunks << replacement.mid(lastEnd, len);
-            newLength += len;
-        }
-
-        lastEnd = result.positionInFile + result.matchLength;
+        lastEnd = match.positionInFile + match.matchLength;
     }
 
-    // 3. trailing string after the last match
-    if (copy.length() > lastEnd) {
-        chunks << copy.mid(lastEnd);
-        newLength += copy.length() - lastEnd;
-    }
-
-    // 4. assemble the chunks together
-    content.resize(newLength);
-    int i = 0;
-    QChar* uc = content.data();
-    for (const auto& chunk : chunks) {
-        int len = chunk.length();
-        memcpy(uc + i, chunk.toUtf8(), static_cast<ulong>(len) * sizeof(QChar));
-        i += len;
-    }
+    appendSlice(result, source, lastEnd, source.size() - lastEnd);
+    content = result;
 }
 
 void FileReplacer::run()

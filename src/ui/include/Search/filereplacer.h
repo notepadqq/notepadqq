@@ -40,8 +40,8 @@ public:
      * @brief replaceAll Replaces all matches in 'content' with 'replacement'.
      * @param doc All of this DocResult's ResultMatches will be replaced
      * @param content This is the string that corresponds to the matches in 'doc'
-     * @param replacement This is the replacement string
-     * @return The number of successful replacements
+     * @param replacement This is the replacement string; "\1" to "\9" insert the matching capture group
+     *                    when 'doc' comes from a regex search
      */
     static void replaceAll(const DocResult& doc, QString& content, const QString& replacement);
 
