@@ -21,6 +21,7 @@ private Q_SLOTS:
     void cleanupTestCase();
     void editorPathIsHtml();
     void acceptedCloseDisconnectsEditorUiController();
+    void acceptedCloseKeepsTabWidgetDestroyedObservers();
     void directWindowDeletionDestroysEditorUiControllerFirst();
 
 private:
@@ -91,6 +92,29 @@ void NotepadqqTest::acceptedCloseDisconnectsEditorUiController()
     QCOMPARE(window->windowTitle(), sentinelTitle);
 
     delete window;
+}
+
+// Ensures the exit-time disconnect leaves destroyed() observers of tab widgets intact.
+// Qt's style sheet cache, for instance, uses destroyed() to drop the entries it keeps per widget
+// address; losing that connection leaves them behind while other windows keep running, and
+// Qt 6.9+ warns about it ("wildcard call disconnects from destroyed signal").
+void NotepadqqTest::acceptedCloseKeepsTabWidgetDestroyedObservers()
+{
+    auto* window = new MainWindow(QStringList());
+    window->setAttribute(Qt::WA_DeleteOnClose, false);
+
+    EditorTabWidget* tabWidget = window->topEditorContainer()->currentTabWidget();
+    bool observerNotified = false;
+    connect(tabWidget, &QObject::destroyed, this, [&observerNotified] { observerNotified = true; });
+
+    QCloseEvent closeEvent;
+    QCoreApplication::sendEvent(window, &closeEvent);
+    QVERIFY(closeEvent.isAccepted());
+
+    delete window;
+
+    // The observer must still fire, because only the container's own connections were cut.
+    QVERIFY(observerNotified);
 }
 
 // Ensures direct deletion tears down the controller before MainWindow's QObject destruction phase.
