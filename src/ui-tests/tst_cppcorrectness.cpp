@@ -800,8 +800,8 @@ void CppCorrectnessTest::themeColorSchemeCarriesThemeColorsForKde()
     const QString scheme = UiThemePalette::toKdeColorScheme(palette);
 
     // Every color set Breeze reads must be present, each with the theme's surface and text color.
-    for (const QString& set : {"Window", "View", "Button", "Selection", "Tooltip", "Header", "Complementary"}) {
-        QVERIFY2(scheme.contains(QString("[Colors:%1]\n").arg(set)), qPrintable(set));
+    for (const char* set : {"Window", "View", "Button", "Selection", "Tooltip", "Header", "Complementary"}) {
+        QVERIFY2(scheme.contains(QString("[Colors:%1]\n").arg(QLatin1String(set))), set);
     }
     QVERIFY(scheme.contains("[Colors:Window]\nBackgroundNormal=" + rgb(QPalette::Window) + "\n"));
     QVERIFY(scheme.contains("ForegroundNormal=" + rgb(QPalette::WindowText) + "\n"));

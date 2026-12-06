@@ -112,7 +112,7 @@ public slots:
     void setSavedIcon(int index, bool saved);
 
 protected:
-    void mouseReleaseEvent(QMouseEvent* ev);
+    void mouseReleaseEvent(QMouseEvent* ev) override;
 
     /**
      * @brief Re-applies the tab bar highlight once the palette changes.
