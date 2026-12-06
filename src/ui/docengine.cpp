@@ -1090,7 +1090,8 @@ DocEngine::DecodedText DocEngine::decodeText(const QByteArray& contents)
     // a few umlauts, such as "Ärger", for a single-byte encoding. ASCII is valid UTF-8 too (issue #904).
     QTextCodec* utf8Codec = QTextCodec::codecForName("UTF-8");
     QTextCodec::ConverterState state;
-    const QString utf8Text = utf8Codec->toUnicode(contents.constData(), contents.size(), &state);
+    // QTextCodec only takes an int length.
+    const QString utf8Text = utf8Codec->toUnicode(contents.constData(), static_cast<int>(contents.size()), &state);
     if (state.invalidChars == 0 && state.remainingChars == 0) {
         DecodedText utf8Decoded;
         utf8Decoded.codec = utf8Codec;
