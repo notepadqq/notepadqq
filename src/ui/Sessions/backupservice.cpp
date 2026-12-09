@@ -5,30 +5,76 @@
 #include "include/mainwindow.h"
 
 #include <QApplication>
+#include <QPointer>
+#include <QScopeGuard>
 
+#include <map>
 #include <set>
 
 QTimer BackupService::s_autosaveTimer;
 bool BackupService::s_autosaveEnabled = false;
+bool BackupService::s_backupInProgress = false;
+int BackupService::s_pauseDepth = 0;
 std::set<BackupService::WindowData> BackupService::s_backupWindowData;
+
+QString BackupService::backupDirForWindow(const MainWindow* wnd)
+{
+    // MainWindow's address is used to have a unique path name.
+    const auto ptrToInt = reinterpret_cast<uintptr_t>(wnd);
+    return PersistentCache::backupDirPath() + QString("/window_%1").arg(ptrToInt);
+}
 
 void BackupService::executeBackup()
 {
-    const auto& backupPath = PersistentCache::backupDirPath();
+    // Querying editors spins nested event loops, in which this timer slot could otherwise be entered again.
+    if (s_backupInProgress)
+        return;
+    s_backupInProgress = true;
+    const auto resetInProgress = qScopeGuard([] { s_backupInProgress = false; });
 
     std::set<WindowData> newData, savedData, temp;
 
+    // Every editor query below waits for JavaScript by spinning a nested event loop that also processes
+    // deferred deletions, so windows and editors can be destroyed while a backup is running. They are
+    // therefore only accessed through QPointers that are re-checked after each wait.
+    std::map<MainWindow*, QPointer<MainWindow>> liveWindows;
+    for (MainWindow* window : MainWindow::instances())
+        liveWindows.emplace(window, QPointer<MainWindow>(window));
+
     // Fill newData with up-to-date window data
-    for (const auto& wnd : MainWindow::instances()) {
+    for (const auto& [ptr, wnd] : liveWindows) {
+        if (wnd.isNull())
+            continue;
+
+        std::vector<QPointer<Editor>> editors;
+        for (Editor* ed : wnd->topEditorContainer()->getOpenEditors())
+            editors.emplace_back(ed);
+
         WindowData wd;
-        wd.ptr = wnd;
-        wnd->topEditorContainer()->forEachEditor([&wd](int, int, EditorTabWidget*, Editor* ed) {
+        wd.ptr = ptr;
+        for (const auto& ed : editors) {
+            if (ed.isNull())
+                continue;
+
             int gen = -1;
-            ed->getHistoryGeneration().tap([&](int value) { gen = value; }).wait();
-            wd.editors.push_back(std::make_pair(ed, gen));
-            return true;
-        });
-        newData.insert(std::move(wd));
+            ed->getHistoryGeneration().tap([&gen](int value) { gen = value; }).wait();
+
+            if (wnd.isNull())
+                break;
+            if (!ed.isNull())
+                wd.editors.push_back(std::make_pair(ed.data(), gen));
+        }
+
+        if (!wnd.isNull())
+            newData.insert(std::move(wd));
+    }
+
+    // Removes the backup of a window that has been closed, including one destroyed while it was being inspected.
+    const auto removeBackupOfClosedWindow = [](MainWindow* ptr) { QDir(backupDirForWindow(ptr)).removeRecursively(); };
+
+    for (const auto& [ptr, wnd] : liveWindows) {
+        if (wnd.isNull())
+            removeBackupOfClosedWindow(ptr);
     }
 
     // Find all closed windows and remove their backups
@@ -38,11 +84,21 @@ void BackupService::executeBackup()
         newData.end(),
         std::inserter(temp, temp.end()));
 
-    for (const auto& item : temp) {
-        const auto ptrToInt = reinterpret_cast<uintptr_t>(item.ptr);
-        const QString cachePath = backupPath + QString("/window_%1").arg(ptrToInt);
-        QDir(cachePath).removeRecursively();
-    }
+    for (const auto& item : temp)
+        removeBackupOfClosedWindow(item.ptr);
+
+    // Saves one window's backup. If the window is destroyed while it is being saved, the partial
+    // backup is removed; otherwise, on failure, another attempt is made the next time executeBackup() runs.
+    const auto backUpWindow = [&](const WindowData& item) {
+        const QPointer<MainWindow>& wnd = liveWindows.at(item.ptr);
+        const bool saved = writeBackup(wnd);
+        if (wnd.isNull()) {
+            removeBackupOfClosedWindow(item.ptr);
+            return;
+        }
+        if (saved)
+            savedData.insert(item);
+    };
 
     // Find all newly created windows and create their backups
     temp.clear();
@@ -52,12 +108,8 @@ void BackupService::executeBackup()
         s_backupWindowData.end(),
         std::inserter(temp, temp.end()));
 
-    for (const auto& item : temp) {
-        // If writeBackup() fails we don't mark this window as saved. Another attempt at saving will be made
-        // next time executeBackup() runs.
-        if (writeBackup(item.ptr))
-            savedData.insert(item);
-    }
+    for (const auto& item : temp)
+        backUpWindow(item);
 
     // Find all persisting windows and re-check whether to save them
     temp.clear();
@@ -70,6 +122,11 @@ void BackupService::executeBackup()
     for (const auto& oldItem : temp) { // oldItem is always from the first set (s_backupWindowData)
         const auto& newItem = *newData.find(oldItem);
 
+        if (liveWindows.at(newItem.ptr).isNull()) {
+            removeBackupOfClosedWindow(newItem.ptr);
+            continue;
+        }
+
         // If oldItem and newItem are fully equal, their contents haven't changed and need not be backed up...
         if (oldItem.isFullyEqual(newItem)) {
             savedData.insert(newItem);
@@ -77,32 +134,28 @@ void BackupService::executeBackup()
         }
 
         // ...otherwise we attempt saving the backup
-        if (writeBackup(newItem.ptr))
-            savedData.insert(newItem);
+        backUpWindow(newItem);
     }
 
     s_backupWindowData = savedData;
 }
 
-bool BackupService::writeBackup(MainWindow* wnd)
+bool BackupService::writeBackup(const QPointer<MainWindow>& wnd)
 {
-    if (wnd == nullptr) {
+    if (wnd.isNull()) {
         return false;
     }
 
     // Save this MainWindow as a session inside the autosave path.
-    // MainWindow's address is used to have a unique path name.
-    const auto& backupPath = PersistentCache::backupDirPath();
-    const auto ptrToInt = reinterpret_cast<uintptr_t>(wnd);
-    const QString cachePath = backupPath + QString("/window_%1").arg(ptrToInt);
-    const QString sessPath = backupPath + QString("/window_%1/window.xml").arg(ptrToInt);
+    const QString cachePath = backupDirForWindow(wnd);
+    const QString sessPath = cachePath + "/window.xml";
 
     TopEditorContainer* topEdCon = wnd->topEditorContainer();
     if (topEdCon == nullptr) {
         return false;
     }
 
-    return Sessions::saveSession(wnd->getDocEngine(), wnd->topEditorContainer(), sessPath, cachePath);
+    return Sessions::saveSession(wnd->getDocEngine(), topEdCon, sessPath, cachePath);
 }
 
 bool BackupService::restoreFromBackup()
@@ -163,7 +216,8 @@ void BackupService::enableAutosave(int intervalInSeconds)
                 s_autosaveTimer.stop();
                 break;
             case Qt::ApplicationActive:
-                s_autosaveTimer.start();
+                if (s_pauseDepth == 0)
+                    s_autosaveTimer.start();
                 break;
             default:
                 break;
@@ -174,7 +228,8 @@ void BackupService::enableAutosave(int intervalInSeconds)
     s_autosaveEnabled = true;
     s_autosaveTimer.setTimerType(Qt::VeryCoarseTimer);
     s_autosaveTimer.setInterval(intervalInSeconds * 1000);
-    s_autosaveTimer.start();
+    if (s_pauseDepth == 0)
+        s_autosaveTimer.start();
 }
 
 void BackupService::disableAutosave()
@@ -199,11 +254,19 @@ void BackupService::clearBackupData()
 }
 
 void BackupService::pause()
-{ s_autosaveTimer.stop(); }
+{
+    ++s_pauseDepth;
+    s_autosaveTimer.stop();
+}
 
 void BackupService::resume()
 {
-    if (s_autosaveEnabled) {
+    if (s_pauseDepth == 0)
+        return;
+
+    // Pauses can nest (e.g. a paused operation that calls another paused operation):
+    // only the outermost resume() restarts the timer.
+    if (--s_pauseDepth == 0 && s_autosaveEnabled) {
         // The previous interval is persisted in s_autosaveTimer.interval()
         s_autosaveTimer.start();
     }

@@ -5,13 +5,16 @@
 #include "include/topeditorcontainer.h"
 
 #include <QDateTime>
+#include <QDebug>
 #include <QFile>
 #include <QFileInfo>
 #include <QLatin1StringView>
+#include <QPointer>
 #include <QTextCodec>
 #include <QXmlStreamReader>
 #include <QXmlStreamWriter>
 
+#include <stdexcept>
 #include <vector>
 
 /* Session XML structure:
@@ -279,9 +282,16 @@ bool saveSession(DocEngine* docEngine, TopEditorContainer* editorContainer, QStr
             return false;
     }
 
-    std::vector<ViewData> viewData;
+    // Snapshot the views and tabs before querying any editor. Every editor query below waits for a reply from
+    // JavaScript by spinning a nested event loop, which also runs deferred deletions. Tabs, views or the whole
+    // window can therefore be closed and destroyed in the middle of this function (e.g. when it runs from the
+    // periodic BackupService timer), so all objects are tracked through QPointer and re-checked after each query.
+    struct ViewSnapshot {
+        QPointer<EditorTabWidget> tabWidget;
+        std::vector<QPointer<Editor>> editors;
+    };
 
-    // Loop through all tabwidgets and their tabs
+    std::vector<ViewSnapshot> views;
     const int tabWidgetsCount = editorContainer->count();
     for (int i = 0; i < tabWidgetsCount; i++) {
         EditorTabWidget* tabWidget = editorContainer->tabWidget(i);
@@ -290,72 +300,114 @@ bool saveSession(DocEngine* docEngine, TopEditorContainer* editorContainer, QStr
             continue;
         }
 
+        ViewSnapshot snapshot;
+        snapshot.tabWidget = tabWidget;
         const int tabCount = tabWidget->count();
+        for (int j = 0; j < tabCount; j++)
+            snapshot.editors.emplace_back(tabWidget->editor(j));
+        views.push_back(std::move(snapshot));
+    }
 
-        viewData.push_back(ViewData());
-        ViewData& currentViewData = viewData.back();
+    const QPointer<TopEditorContainer> containerGuard(editorContainer);
+    const QPointer<DocEngine> docEngineGuard(docEngine);
 
-        for (int j = 0; j < tabCount; j++) {
-            auto editor = tabWidget->editor(j);
-            bool isClean = true;
-            editor->isCleanP().wait().tap([&](bool _isClean) { isClean = _isClean; });
-            bool isOrphan = editor->filePath().isEmpty();
-            IndentationMode indentInfo = editor->indentationMode();
+    std::vector<ViewData> viewData;
 
-            if (isOrphan && !cacheModifiedFiles)
-                continue; // Don't save temporary files if we're not caching tabs
+    try {
+        for (const auto& view : views) {
+            viewData.push_back(ViewData());
+            ViewData& currentViewData = viewData.back();
 
-            TabData td;
+            for (const auto& editorGuard : view.editors) {
+                // Returns true if anything this iteration relies on was destroyed or moved while waiting for
+                // the editor. The session would then be incomplete, so the save is aborted.
+                const auto invalidated = [&] {
+                    return containerGuard.isNull() || docEngineGuard.isNull() || view.tabWidget.isNull() ||
+                           editorGuard.isNull() || view.tabWidget->indexOf(editorGuard.data()) < 0;
+                };
 
-            if (!isClean && cacheModifiedFiles) {
-                // Tab is dirty, meaning it needs to be cached.
-                QUrl cacheFilePath = PersistentCache::createValidCacheName(cacheDir, tabWidget->tabText(j));
-
-                td.cacheFilePath = cacheFilePath.toLocalFile();
-
-                if (!docEngine->write(cacheFilePath, editor)) {
+                if (invalidated())
                     return false;
+
+                Editor* editor = editorGuard.data();
+                // If the editor does not answer, assume it is dirty so that its contents are cached rather than lost.
+                bool isClean = false;
+                // tap() must come before wait(): callbacks on an already-settled promise run asynchronously.
+                editor->isCleanP().tap([&](bool _isClean) { isClean = _isClean; }).wait();
+                if (invalidated())
+                    return false;
+
+                const bool isOrphan = editor->filePath().isEmpty();
+                if (isOrphan && !cacheModifiedFiles)
+                    continue; // Don't save temporary files if we're not caching tabs
+
+                const IndentationMode indentInfo = editor->indentationMode();
+                if (invalidated())
+                    return false;
+
+                TabData td;
+
+                if (!isClean && cacheModifiedFiles) {
+                    // Tab is dirty, meaning it needs to be cached.
+                    QUrl cacheFilePath =
+                        PersistentCache::createValidCacheName(cacheDir, view.tabWidget->tabText(editor));
+
+                    td.cacheFilePath = cacheFilePath.toLocalFile();
+
+                    const bool written = docEngine->write(cacheFilePath, editor);
+                    if (invalidated() || !written)
+                        return false;
+                } else if (isOrphan) {
+                    // Since we didn't cache the file and it is an orphan, we won't save it in the session.
+                    continue;
                 }
-            } else if (isOrphan) {
-                // Since we didn't cache the file and it is an orphan, we won't save it in the session.
-                continue;
-            }
-            // Else tab is an opened unmodified file, we don't have to do anything special.
+                // Else tab is an opened unmodified file, we don't have to do anything special.
 
-            td.filePath = !isOrphan ? editor->filePath().toLocalFile() : "";
+                td.filePath = !isOrphan ? editor->filePath().toLocalFile() : "";
 
-            // Finally save other misc information about the tab.
-            const auto& cursorPos = editor->cursorPosition();
-            const auto& scrollPos = editor->scrollPosition();
-            td.cursorX = cursorPos.first;
-            td.cursorY = cursorPos.second;
-            td.scrollX = scrollPos.first;
-            td.scrollY = scrollPos.second;
-            td.active = tabWidget->currentEditor() == editor;
-            td.language = editor->getLanguage()->id;
+                // Finally save other misc information about the tab.
+                const auto cursorPos = editor->cursorPosition();
+                if (invalidated())
+                    return false;
+                const auto scrollPos = editor->scrollPosition();
+                if (invalidated())
+                    return false;
 
-            // Cache the custom indentation state of the file
-            if (editor->isUsingCustomIndentationMode()) {
-                td.customIndent = true;
-                td.useTabs = indentInfo.useTabs;
-                td.tabSize = indentInfo.size;
-            }
-            // If we're caching and there's a file opened in the tab we want to inform the
-            // user whether the file's contents have changed since Nqq was last opened.
-            // For this we save and later compare the modification date.
-            if (!isOrphan && cacheModifiedFiles) {
-                // As a special case, if the file has *already* changed we set the modification
-                // time to 1 so we always trigger the warning.
-                if (editor->fileOnDiskChanged())
-                    td.lastModified = 1;
-                else
-                    td.lastModified = QFileInfo(td.filePath).lastModified().toMSecsSinceEpoch();
-            }
+                td.cursorX = cursorPos.first;
+                td.cursorY = cursorPos.second;
+                td.scrollX = scrollPos.first;
+                td.scrollY = scrollPos.second;
+                td.active = view.tabWidget->currentEditor() == editor;
+                td.language = editor->getLanguage()->id;
 
-            currentViewData.tabs.push_back(td);
+                // Cache the custom indentation state of the file
+                if (editor->isUsingCustomIndentationMode()) {
+                    td.customIndent = true;
+                    td.useTabs = indentInfo.useTabs;
+                    td.tabSize = indentInfo.size;
+                }
+                // If we're caching and there's a file opened in the tab we want to inform the
+                // user whether the file's contents have changed since Nqq was last opened.
+                // For this we save and later compare the modification date.
+                if (!isOrphan && cacheModifiedFiles) {
+                    // As a special case, if the file has *already* changed we set the modification
+                    // time to 1 so we always trigger the warning.
+                    if (editor->fileOnDiskChanged())
+                        td.lastModified = 1;
+                    else
+                        td.lastModified = QFileInfo(td.filePath).lastModified().toMSecsSinceEpoch();
+                }
 
+                currentViewData.tabs.push_back(td);
+
+            } // end for
         } // end for
-    } // end for
+    } catch (const std::runtime_error& error) {
+        // A legacy editor query timed out. Letting the exception escape would terminate the
+        // application when this runs from a timer or other Qt slot.
+        qWarning() << "Unable to save session:" << error.what();
+        return false;
+    }
 
     // Write all information to a session file
     QFile file(sessionPath);
