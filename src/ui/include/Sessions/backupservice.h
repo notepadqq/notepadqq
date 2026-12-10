@@ -1,6 +1,7 @@
 #ifndef AUTOSAVE_H
 #define AUTOSAVE_H
 
+#include <QPointer>
 #include <QSharedPointer>
 #include <QString>
 #include <QTimer>
@@ -45,11 +46,12 @@ public:
     static void clearBackupData();
 
     /**
-     * @brief Pause the timer, if it is running.
+     * @brief Pause the timer, if it is running. Pauses nest: every call must be
+     *        balanced by a call to resume().
      */
     static void pause();
     /**
-     * @brief Resume the timer, if it was paused.
+     * @brief Resume the timer once every pause() has been balanced.
      *        You can safely call this method even if the
      *        backup service is disabled by the user, as
      *        the timer is resumed only if it was previously
@@ -60,6 +62,10 @@ public:
 private:
     static QTimer s_autosaveTimer;
     static bool s_autosaveEnabled;
+    /// True while executeBackup() runs; prevents re-entry from the nested event loops it spins.
+    static bool s_backupInProgress;
+    /// Number of pause() calls not yet balanced by resume().
+    static int s_pauseDepth;
 
     /**
      * @brief The WindowData struct contains a list Editor*'s and the history generation
@@ -93,7 +99,13 @@ private:
      * @brief writeBackup Writes a backup of the given MainWindow into a unique location inside the backupCache
      * @return True if the backup was created successfully
      */
-    static bool writeBackup(MainWindow* wnd);
+    static bool writeBackup(const QPointer<MainWindow>& wnd);
+
+    /**
+     * @brief backupDirForWindow Returns the directory holding the backup of the given window.
+     *        Only the pointer's value is used, so the window may already be destroyed.
+     */
+    static QString backupDirForWindow(const MainWindow* wnd);
 };
 
 /**
@@ -105,11 +117,27 @@ class BackupServicePauser {
 public:
     inline explicit BackupServicePauser() {}
 
+    BackupServicePauser(const BackupServicePauser&) = delete;
+    BackupServicePauser& operator=(const BackupServicePauser&) = delete;
+
     // We can't pause it from the constructor because then we get a "unused var" warning
     // whenever this object is instantiated.
-    inline void pause() { BackupService::pause(); }
+    inline void pause()
+    {
+        if (m_paused)
+            return;
+        m_paused = true;
+        BackupService::pause();
+    }
 
-    inline ~BackupServicePauser() { BackupService::resume(); }
+    inline ~BackupServicePauser()
+    {
+        if (m_paused)
+            BackupService::resume();
+    }
+
+private:
+    bool m_paused = false;
 };
 
 #endif // AUTOSAVE_H
