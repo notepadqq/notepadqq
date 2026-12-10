@@ -118,9 +118,7 @@ void NotepadqqTest::directWindowDeletionDestroysEditorUiControllerFirst()
 
 // Returns the backup directory BackupService uses for a window (it is keyed by the window's address).
 static QString backupDirForWindow(const MainWindow* window)
-{
-    return PersistentCache::backupDirPath() + QString("/window_%1").arg(reinterpret_cast<uintptr_t>(window));
-}
+{ return PersistentCache::backupDirPath() + QString("/window_%1").arg(reinterpret_cast<uintptr_t>(window)); }
 
 // Runs @p action when @p editor receives the reply to @p message. The reply is processed inside the nested event
 // loop of whoever is waiting for it, so this simulates the user acting while that caller is blocked on the editor.
